@@ -1,0 +1,73 @@
+#version: '3.8'
+
+services:
+  # 1. Database Layer (PostgreSQL + PostGIS)
+  db:
+    image: postgis/postgis:15-3.3
+    container_name: assistly_postgres_local
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres_password
+      POSTGRES_DB: assistly_tasks
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d assistly_tasks"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # 2. In-Memory Message Bus (Redis)
+  redis:
+    image: redis:7-alpine
+    container_name: assistly_redis_local
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # 3. Core Task Service Web API
+  task_service:
+    build:
+      context: .
+      dockerfile: ./services/task_service/Dockerfile
+    container_name: assistly_task_service
+    ports:
+      - "8001:8001"
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres_password@db:5432/assistly_tasks
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    volumes:
+      - .:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # 4. Asynchronous Event Consumer
+  event_consumer:
+    build:
+      context: .
+      dockerfile: ./services/task_service/Dockerfile
+    container_name: assistly_event_consumer
+    command: uv run python -m services.task_service.consumer
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres_password@db:5432/assistly_tasks
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
+    volumes:
+      - .:/app
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
