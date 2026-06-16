@@ -5,9 +5,11 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "alembic>=1.18.4",
     "asyncpg>=0.31.0",
     "celery>=5.6.3",
     "fastapi>=0.136.3",
+    "geoalchemy2>=0.20.0",
     "greenlet>=3.5.1",
     "openai>=2.41.0",
     "psycogreen>=1.0.2",
