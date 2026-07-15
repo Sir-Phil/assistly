@@ -1,14 +1,24 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import FastAPI, Depends, HTTPException, status, Request, Header
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 from pydantic import BaseModel
 from uuid import UUID
-from typing import Optional
+from typing import Optional, Dict, Any
+import hmac
+import hashlib
+import json
+import os
+from typing import List 
 
 # Ensure you are importing the explicit async engine instance you created
 from .database import engine, get_db, Base 
 from .models import Task, TaskState
 from .event_bus import publish_event
+
+# Configuration for Webhook Verification
+PAYSTACK_SECRET_KEY = os.getenv("PAYSTACK_SECRET_KEY", "your_paystack_secret_key_here")
+ENV = os.getenv("ENV", "development")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -27,6 +37,8 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# --- Schemas ---
+
 class TaskCreateRequest(BaseModel):
     client_id: UUID
     raw_description: str
@@ -41,6 +53,26 @@ class TaskResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+# Pydantic schemas for documenting and validating Paystack payload structure
+class PaystackMetadata(BaseModel):
+    task_id: UUID
+    client_id: UUID
+
+class PaystackData(BaseModel):
+    id: int
+    domain: str
+    status: str
+    reference: str
+    amount: int  # Amount in kobo (NGN * 100)
+    metadata: PaystackMetadata
+
+class PaystackWebhookPayload(BaseModel):
+    event: str
+    data: PaystackData
+
+
+# --- Core Endpoints ---
 
 @app.post("/tasks", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
 async def create_task(payload: TaskCreateRequest, db: AsyncSession = Depends(get_db)):
@@ -74,9 +106,101 @@ async def create_task(payload: TaskCreateRequest, db: AsyncSession = Depends(get
     
     return new_task
 
+
 @app.get("/tasks/{task_id}", response_model=TaskResponse)
 async def get_task_details(task_id: UUID, db: AsyncSession = Depends(get_db)):
     task = await db.get(Task, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task assignment target not found")
     return task
+
+@app.get("/tasks", response_model=List[TaskResponse])
+async def get_all_tasks(
+    limit: int = 10, 
+    offset: int = 0, 
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Retrieves a list of all created tasks, supporting pagination 
+    via limit and offset query parameters.
+    """
+    result = await db.execute(
+        select(Task)
+        .order_by(Task.id)  # Keeps sorting consistent
+        .limit(limit)
+        .offset(offset)
+    )
+    tasks = result.scalars().all()
+    return tasks
+
+
+# --- Paystack Webhook Integration ---
+
+@app.post("/webhooks/paystack", status_code=status.HTTP_200_OK)
+async def paystack_webhook(
+    request: Request,
+    payload: PaystackWebhookPayload, # Provides automatic validation and Swagger modeling
+    x_paystack_signature: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Receives events asynchronously from Paystack. Confirms transaction success,
+    upgrades the task state to MATCHING, and broadcasts payment.captured_success.
+    """
+    # 1. Read raw body to calculate local HMAC digest
+    payload_bytes = await request.body()
+    
+    # 2. Security validation (Enforced strictly outside development envs)
+    if ENV != "development":
+        if not x_paystack_signature:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, 
+                detail="Signature verification failed: Missing header"
+            )
+            
+        computed_signature = hmac.new(
+            PAYSTACK_SECRET_KEY.encode('utf-8'),
+            payload_bytes,
+            hashlib.sha512
+        ).hexdigest()
+        
+        if not hmac.compare_digest(computed_signature, x_paystack_signature):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, 
+                detail="Signature verification failed: Hash mismatch"
+            )
+    else:
+        # Graceful warning log in development
+        print("[DEV NOTICE] Skipping Paystack HMAC signature check for local Docker evaluation.")
+
+    # 3. Process the capture event
+    if payload.event == "charge.success":
+        task_id = payload.data.metadata.task_id
+        
+        # Pull the task from PostgreSQL using your Async Session structure
+        result = await db.execute(select(Task).where(Task.id == task_id))
+        task = result.scalars().first()
+        
+        if not task:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task mapping reference not found")
+            
+        # 4. Handle State Change Transition
+        if task.state == TaskState.WAITING_PAYMENT:
+            task.state = TaskState.MATCHING
+            await db.commit()
+            
+            # 5. Broadcast success onto redis message broker
+            publish_event(
+                event_name="payment.captured_success",
+                payload={
+                    "task_id": str(task.id),
+                    "client_id": str(task.client_id),
+                    "amount_naira": payload.data.amount / 100.0, # Convert kobo to standard currency unit
+                    "reference": payload.data.reference
+                }
+            )
+            return {"status": "success", "message": f"Task {task.id} transitioned to MATCHING."}
+            
+        return {"status": "ignored", "message": f"Task {task_id} is already in state: {task.state}"}
+        
+    return {"status": "ignored", "message": f"Unsupported notification event: {payload.event}"}

@@ -43,8 +43,10 @@ services:
       - DATABASE_URL=postgresql+asyncpg://postgres:postgres_password@db:5432/assistly_tasks
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - UV_LINK_MODE=copy
     volumes:
       - .:/app
+      - /app/.venv
     depends_on:
       db:
         condition: service_healthy
@@ -63,8 +65,10 @@ services:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
+      - UV_LINK_MODE=copy
     volumes:
       - .:/app
+      - /app/.venv
     depends_on:
       redis:
         condition: service_healthy
