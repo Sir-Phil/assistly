@@ -1,6 +1,7 @@
 import enum
 from sqlalchemy import Column, String, Text, Enum, DateTime, ForeignKey
 from sqlalchemy.dialects.postgresql import UUID
+from geoalchemy2 import Geography
 import uuid
 from datetime import datetime
 from .database import Base
@@ -27,3 +28,17 @@ class Task(Base):
     pickup_location = Column(String, nullable=True) 
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+class Assistant(Base):
+    __tablename__ = "assistants"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name = Column(String, nullable=False)
+    is_active = Column(Boolean, default=True)
+    is_available = Column(Boolean, default=True)
+    
+    # PostGIS geography point (longitude, latitude) SRID 4326
+    current_location = Column(Geography(geometry_type='POINT', srid=4326), nullable=True)
+    
+    # Categorical skills of the assistant (e.g., ["procurement", "delivery"])
+    skills = Column(String, nullable=True)

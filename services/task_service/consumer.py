@@ -5,6 +5,7 @@ import redis
 from openai import OpenAI
 from pydantic import BaseModel, Field
 from services.task_service.config import settings
+from .matcher import handle_payment_success_event
 
 # Configuration parameters
 REDIS_HOST = settings.redis_host
@@ -92,6 +93,17 @@ async def event_listener_loop():
         except Exception as e:
             print(f" [!] Consumer Processing Error: {str(e)}")
             await asyncio.sleep(2)
+
+async def route_event(event_name: str, payload: dict):
+    if event_name == "task.created":
+        # ... Your existing Gemini parser code ...
+        pass
+        
+    elif event_name == "payment.captured_success":
+        # Run our fresh geospatial assignment logic
+        await handle_payment_success_event(payload)
+
+        
 
 if __name__ == "__main__":
     asyncio.run(event_listener_loop())
