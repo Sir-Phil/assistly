@@ -61,6 +61,7 @@ services:
     container_name: assistly_event_consumer
     command: uv run python -m services.task_service.consumer
     environment:
+      - PYTHONUNBUFFERED=1  # <-- Add this line
       - DATABASE_URL=postgresql+asyncpg://postgres:postgres_password@db:5432/assistly_tasks
       - REDIS_HOST=redis
       - REDIS_PORT=6379

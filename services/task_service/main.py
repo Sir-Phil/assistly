@@ -4,12 +4,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from pydantic import BaseModel
 from uuid import UUID
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 import hmac
 import hashlib
 import json
 import os
-from typing import List 
 
 # Ensure you are importing the explicit async engine instance you created
 from .database import engine, get_db, Base 
@@ -71,8 +70,14 @@ class PaystackWebhookPayload(BaseModel):
     event: str
     data: PaystackData
 
+# Pydantic schema for task completion proof
+class TaskCompleteRequest(BaseModel):
+    assistant_id: UUID
+    completion_notes: Optional[str] = None
+    proof_image_url: Optional[str] = None
 
-# --- Core Endpoints ---
+
+# --- Core Task Endpoints ---
 
 @app.post("/tasks", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
 async def create_task(payload: TaskCreateRequest, db: AsyncSession = Depends(get_db)):
@@ -114,6 +119,7 @@ async def get_task_details(task_id: UUID, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Task assignment target not found")
     return task
 
+
 @app.get("/tasks", response_model=List[TaskResponse])
 async def get_all_tasks(
     limit: int = 10, 
@@ -132,6 +138,55 @@ async def get_all_tasks(
     )
     tasks = result.scalars().all()
     return tasks
+
+
+@app.post("/tasks/{task_id}/complete", status_code=status.HTTP_200_OK)
+async def complete_task(
+    task_id: UUID, 
+    payload: TaskCompleteRequest, 
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Submits proof of completion, transitions task state to COMPLETED, 
+    and triggers the automatic escrow payout sequence to the assistant.
+    """
+    # 1. Fetch Task
+    result = await db.execute(select(Task).where(Task.id == task_id))
+    task = result.scalars().first()
+    
+    if not task:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, 
+            detail="Task assignment target not found"
+        )
+        
+    # 2. Guard Check: Task must be in ACCEPTED or IN_TRANSIT state
+    if task.state not in [TaskState.ACCEPTED, TaskState.IN_TRANSIT]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, 
+            detail=f"Cannot complete task currently in '{task.state}' state."
+        )
+        
+    # 3. Transition State
+    task.state = TaskState.COMPLETED
+    await db.commit()
+    
+    # 4. Broadcast task.completed event to trigger Escrow Payout
+    publish_event(
+        event_name="task.completed",
+        payload={
+            "task_id": str(task.id),
+            "client_id": str(task.client_id),
+            "assistant_id": str(payload.assistant_id),
+            "completion_notes": payload.completion_notes,
+            "proof_image_url": payload.proof_image_url
+        }
+    )
+    
+    return {
+        "status": "success", 
+        "message": f"Task {task.id} marked as COMPLETED. Escrow release sequence initiated."
+    }
 
 
 # --- Paystack Webhook Integration ---

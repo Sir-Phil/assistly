@@ -53,57 +53,82 @@ def parse_task_intent_with_ai(raw_description: str) -> StructuredTaskData:
     )
     return completion.choices[0].message.parsed
 
+async def handle_task_created_event(payload: dict):
+    """
+    Handles AI intent extraction when a raw task draft is registered.
+    """
+    task_id = payload.get("task_id")
+    raw_desc = payload.get("raw_description")
+    
+    print(f" [..] Processing task {task_id} through AI Model Engine...")
+    structured_data = parse_task_intent_with_ai(raw_desc)
+    print(f" [✓] Extracted Intents: {structured_data.model_dump()}")
+
+async def handle_task_completed_event(payload: dict):
+    """
+    Handles automated escrow release/transfer sequence upon task completion.
+    """
+    task_id = payload.get("task_id")
+    assistant_id = payload.get("assistant_id")
+    proof_url = payload.get("proof_image_url")
+    
+    print(f"\n [💰] Escrow Release Engine: Task {task_id} marked COMPLETED.")
+    print(f" [..] Proof attached: {proof_url or 'None'}")
+    print(f" [..] Executing Paystack Transfer payout to Assistant {assistant_id}...")
+    
+    # Simulate API payout processing latency
+    await asyncio.sleep(1)
+    
+    print(f" [✓] Escrow Released! Funds transferred successfully for Task {task_id}.\n")
+
+async def route_event(event_name: str, payload: dict):
+    """
+    Main Event Router mapping incoming event types to specific microservice handlers.
+    """
+    if event_name == "task.created":
+        await handle_task_created_event(payload)
+        
+    elif event_name == "payment.captured_success":
+        await handle_payment_success_event(payload)
+        
+    elif event_name == "task.completed":
+        await handle_task_completed_event(payload)
+        
+    else:
+        print(f" [!] Unhandled event type: {event_name}")
+
 async def event_listener_loop():
     """
-    Subscribes to Redis pub/sub streams and processes inbound tasks reactively.
+    Subscribes to Redis pub/sub streams and processes inbound events reactively.
     """
     r = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0)
     pubsub = r.pubsub()
     
-    # Subscribe strictly to the channel emitted when a user creates a task draft
-    pubsub.subscribe("task.created")
-    print(" [*] Assistly Event Consumer online. Listening for events on 'task.created'...")
+    # Subscribe to all channels driving our task lifecycle state machine
+    channels = ["task.created", "payment.captured_success", "task.completed"]
+    pubsub.subscribe(*channels)
+    print(f" [*] Assistly Event Consumer online. Listening for events on {channels}...", flush=True)
 
     while True:
         try:
-            # Check for fresh messages out of the pipe (Non-blocking poll loop variant)
+            # Check for fresh messages out of the pipe (Non-blocking poll loop)
             message = pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
             if message:
                 event_data = json.loads(message['data'].decode('utf-8'))
-                print(f" [->] Received event: {event_data['event_name']} ({event_data['event_id']})")
                 
-                # Extract targeted data parameters
-                task_payload = event_data.get("data", {})
-                task_id = task_payload.get("task_id")
-                raw_desc = task_payload.get("raw_description")
+                event_name = event_data.get("event_name")
+                event_id = event_data.get("event_id")
+                payload = event_data.get("data", {})
                 
-                print(f" [..] Processing task {task_id} through AI Model Engine...")
+                print(f" [->] Received event: {event_name} ({event_id})")
                 
-                # Execute AI classification logic
-                structured_data = parse_task_intent_with_ai(raw_desc)
-                
-                print(f" [✓] Extracted Intents: {structured_data.model_dump()}")
-                
-                # NEXT STEPS IN CHOREOGRAPHY:
-                # 1. Update the PostgreSQL record with the parsed `task_category` and metadata tags.
-                # 2. Emit a `task.parsed` event so the matching framework knows it's time to run 
-                #    the PostGIS geo-radius check against active assistant coordinates.
+                # Route payload to appropriate event handler
+                await route_event(event_name, payload)
                 
             await asyncio.sleep(0.1)
         except Exception as e:
             print(f" [!] Consumer Processing Error: {str(e)}")
             await asyncio.sleep(2)
-
-async def route_event(event_name: str, payload: dict):
-    if event_name == "task.created":
-        # ... Your existing Gemini parser code ...
-        pass
-        
-    elif event_name == "payment.captured_success":
-        # Run our fresh geospatial assignment logic
-        await handle_payment_success_event(payload)
-
-        
 
 if __name__ == "__main__":
     asyncio.run(event_listener_loop())

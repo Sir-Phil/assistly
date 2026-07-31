@@ -1,13 +1,14 @@
 import json
 import asyncio
+from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
-from .database import session_maker  # Your async sessionmaker
+from .database import AsyncSessionLocal
 from .models import Task, Assistant, TaskState
 
-async def find_local_assistants(task_id: str, db: AsyncSession):
+async def find_local_assistants(task_id: UUID, db: AsyncSession):
     """
-    Uses PostGIS spatial queries to find the closest, available assistants
+    Uses PostGIS spatial queries to find the closest available assistants
     within a 10km (10000 meters) radius of the task's pickup location.
     """
     # 1. Fetch the target task
@@ -15,13 +16,12 @@ async def find_local_assistants(task_id: str, db: AsyncSession):
     task = result.scalars().first()
     
     if not task or not task.pickup_location:
-        print(f"[-] Matcher Error: Task {task_id} has no pickup location defined.")
+        print(f"[-] Matcher Error: Task {task_id} has no pickup location defined.", flush=True)
         return []
 
-    print(f"[..] Finding assistants near coordinate: {task.pickup_location}")
+    print(f"[..] Finding assistants near coordinate: {task.pickup_location}", flush=True)
 
     # 2. Query assistants within 10km radius using PostGIS ST_DWithin
-    # We use a raw SQL spatial boundary check to seamlessly interface with GeoAlchemy2/PostGIS
     spatial_query = text("""
         SELECT id, name, ST_Distance(current_location, ST_GeomFromText(:pickup_loc, 4326)) as distance
         FROM assistants
@@ -37,7 +37,8 @@ async def find_local_assistants(task_id: str, db: AsyncSession):
     """)
 
     results = await db.execute(spatial_query, {"pickup_loc": task.pickup_location})
-    matched_candidates = results.all()
+    # Fetch mapping representations so attribute/key access works cleanly
+    matched_candidates = results.mappings().all()
 
     return matched_candidates
 
@@ -46,29 +47,38 @@ async def handle_payment_success_event(event_data: dict):
     """
     Triggered when a payment event is processed.
     """
-    task_id = event_data.get("task_id")
-    print(f"[\u26a1] Matcher detected payment success for Task {task_id}. Initiating geospatial lookup...")
+    raw_task_id = event_data.get("task_id")
+    if not raw_task_id:
+        print("[-] Matcher Error: Received payment event without a task_id.", flush=True)
+        return
 
-    async with session_maker() as db:
+    task_id = UUID(str(raw_task_id))
+    print(f"[⚡] Matcher detected payment success for Task {task_id}. Initiating geospatial lookup...", flush=True)
+
+    async with AsyncSessionLocal() as db:
         candidates = await find_local_assistants(task_id, db)
         
         if not candidates:
-            print(f"[-] No qualified assistants found within 10km for Task {task_id}.")
-            # Here you would typically expand the radius or notify dispatch support
+            print(f"[-] No qualified assistants found within 10km for Task {task_id}.", flush=True)
             return
 
-        print(f"[\u2713] Found {len(candidates)} local candidate(s) nearby:")
+        print(f"[✓] Found {len(candidates)} local candidate(s) nearby:", flush=True)
         for idx, assistant in enumerate(candidates, 1):
-            # assistant format: (id, name, distance_in_meters)
-            print(f"   {idx}. {assistant.name} ({round(assistant.distance / 1000, 2)} km away) - ID: {assistant.id}")
+            dist_km = round(assistant["distance"] / 1000, 2)
+            print(f"   {idx}. {assistant['name']} ({dist_km} km away) - ID: {assistant['id']}", flush=True)
             
-        # Assign the closest one (First element in the sorted results)
+        # Assign the closest candidate
         closest_assistant = candidates[0]
-        print(f"[-->] Auto-assigning Task {task_id} to closest candidate: {closest_assistant.name}")
+        print(f"[-->] Auto-assigning Task {task_id} to closest candidate: {closest_assistant['name']}", flush=True)
         
-        # Update Task State in DB
+        # Update Task in DB with assigned assistant ID and new state
         task_result = await db.execute(select(Task).where(Task.id == task_id))
         task = task_result.scalars().first()
-        task.state = TaskState.ACCEPTED # Or TaskState.ASSIGNED if you have that state defined
-        await db.commit()
-        print(f"[\u2713] Task {task_id} successfully accepted!")
+        
+        if task:
+            task.assistant_id = closest_assistant["id"]  # Set the assistant association
+            task.state = TaskState.ACCEPTED
+            await db.commit()
+            print(f"[✓] Task {task_id} successfully assigned to {closest_assistant['name']} and marked as ACCEPTED!", flush=True)
+        else:
+            print(f"[-] Matcher Error: Could not locate task record for {task_id} to update state.", flush=True)

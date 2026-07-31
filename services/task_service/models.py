@@ -1,5 +1,5 @@
 import enum
-from sqlalchemy import Column, String, Text, Enum, DateTime, ForeignKey
+from sqlalchemy import Column, String, Text, Enum, DateTime, ForeignKey, Boolean
 from sqlalchemy.dialects.postgresql import UUID
 from geoalchemy2 import Geography
 import uuid
@@ -20,6 +20,7 @@ class Task(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     client_id = Column(UUID(as_uuid=True), nullable=False)
+    assistant_id = Column(UUID(as_uuid=True), ForeignKey("assistants.id"), nullable=True) 
     state = Column(Enum(TaskState), default=TaskState.DRAFT, nullable=False)
     raw_description = Column(Text, nullable=False)
     
